@@ -10,6 +10,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Sans+Condensed:wght@500;600&display=swap">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="pasta-do-painel.js?v=v12"></script>
 <style>
 /* Layout: cabeçalho marinho com abas; aba 1 = grade de cartões por cargo + detalhe; aba 2 = lista única de indicadores para preencher */
 :root{
@@ -135,7 +136,8 @@ input[type=search]{flex:1;min-width:180px}
 </style>
 <header class="top"><div class="wrap">
   <div class="hrow"><div><div class="eyebrow">Superintendência Interior · Plano de metas 2026</div><h1>Metas 2026 por Cargo</h1>
-  <details class="versao"><summary><b>v11</b> 30/12/2026 · ver histórico de versões</summary><ul>
+  <details class="versao"><summary><b>v12</b> 30/12/2026 · ver histórico de versões</summary><ul>
+    <li><b>v12 · 30/12/2026</b> — usa a pasta conectada na Central de links (sem botão de conectar) e mostra, embaixo do nome, a data do arquivo mais recente carregado.</li>
     <li><b>v11 · 30/12/2026</b> — painel em repositório próprio, sem o link para a página de painéis.</li>
     <li><b>v10 · 15/12/2026</b> — nas metas em R$ MM a planilha mensal trabalha em reais (meta de 6.500.000,00 e 541.666,67 por mês); o painel continua mostrando em R$ MM.</li>
     <li><b>v9 · 15/12/2026</b> — ao atualizar, confere se cada planilha mensal está no modelo atual; planilha de modelo antigo é refeita no modelo novo já com os dados (meta, realizado e observação de cada mês), com cópia da antiga em "Backup planilhas antigas"; avisa planilhas fora do modelo e realizado digitado como texto.</li>
@@ -335,15 +337,23 @@ let dir = null;
 const pastaDe = I => I.nome.normalize('NFD').replace(/\p{M}/gu, '').replace(/[\\/:*?"<>|]/g, '-').replace(/\s+/g, ' ').trim().slice(0, 120);
 const PASTA2IND = Object.fromEntries(DATA.ind.map(I => [pastaDe(I).toLowerCase(), I.id]));
 function idb(fn) { return new Promise((ok, ko) => { const r = indexedDB.open('metas2026', 1); r.onupgradeneeded = () => r.result.createObjectStore('h'); r.onerror = () => ko(r.error); r.onsuccess = () => { const t = r.result.transaction('h', 'readwrite'); const q = fn(t.objectStore('h')); t.oncomplete = () => ok(q && q.result); t.onerror = () => ko(t.error); }; }); }
-async function conectarPasta(nova) {
-  try {
-    if (nova || !dir) { if (!nova) dir = await idb(s => s.get('pasta')).catch(() => null); if (!dir || nova) dir = await window.showDirectoryPicker({ id: 'metas2026', mode: 'readwrite' }); }
-    if ((await dir.queryPermission({ mode: 'readwrite' })) !== 'granted' && (await dir.requestPermission({ mode: 'readwrite' })) !== 'granted') { toast('Sem permissão para usar a pasta.', true); return; }
-    idb(s => s.put(dir, 'pasta')).catch(() => {});
-    await lerPasta(); const rc = resumoCriacao(); toast('Pasta conectada: ' + dir.name + (rc ? ' · ' + rc : ''));
-  } catch (e) { if (e.name !== 'AbortError') toast('Não foi possível conectar a pasta: ' + e.message, true); }
+/* A pasta vem da Central de links (pasta-do-painel.js). Ler pede só leitura; criar as subpastas e salvar pedem a gravação.
+   Só grava na subpasta do Metas: se ela não foi achada, nada é criado na pasta-raiz. */
+let propria = false;
+const pastaCentral = PastaDoPainel.liga({
+  painel: 'metas', reserva: () => idb(s => s.get('pasta')),
+  estado: s => faixaPasta.estado(s),
+  ler: async r => { dir = r.pasta; propria = r.propria; await lerPasta(); const rc = resumoCriacao(); toast('Pasta lida: ' + dir.name + (rc ? ' · ' + rc : '')); }
+});
+const faixaPasta = PastaDoPainel.faixa(document.querySelector('main'));
+faixaPasta.botao.onclick = () => pastaCentral.carregar();
+async function podeGravar(pedir) { return propria && !!dir && await PastaDoPainel.permitida(dir, pedir, 'readwrite'); }
+async function exigeGravacao() {
+  if (!propria) throw new Error('a pasta “Metas 2026” não foi encontrada na pasta da Central de links; crie a pasta com esse nome e atualize');
+  if (!await podeGravar(true)) throw new Error('sem permissão de gravação');
 }
-const VERSAO = 'v11 · 30/12/2026';
+async function liberarGravacao() { try { await exigeGravacao(); await lerPasta(); const rc = resumoCriacao(); if (rc) toast(rc); } catch (e) { toast('Não foi possível gravar na pasta: ' + e.message, true); } }
+const VERSAO = 'v12 · 30/12/2026';
 const MODELO_XLSX = 'Preencher - planilha mensal.xlsx', MODELO_DOCX = 'Preencher - justificativa.docx';
 let criacao = null;
 const BACKUP = 'Backup planilhas antigas';
@@ -580,12 +590,13 @@ async function criarSubpastas() {
   return novas;
 }
 async function lerPasta() {
-  let novas = 0;
-  try { novas = await criarSubpastas(); } catch (e) { toast('Não foi possível criar as subpastas: ' + e.message, true); }
-  const evs = {}, planilha = {}; let vals = {}; let lidas = 0;
+  let novas = 0; criacao = null; st.valid = null;
+  const grava = await podeGravar(false);
+  if (grava) try { novas = await criarSubpastas(); } catch (e) { toast('Não foi possível criar as subpastas: ' + e.message, true); }
+  const evs = {}, planilha = {}; let vals = {}; let lidas = 0; const lidos = [];
   progOp('Lendo subpastas', 0, DATA.ind.length);
   for await (const [nome, hd] of dir.entries()) {
-    if (hd.kind === 'file' && nome === 'dados-metas-2026.json') { try { vals = JSON.parse(await (await hd.getFile()).text()); } catch {} continue; }
+    if (hd.kind === 'file' && nome === 'dados-metas-2026.json') { try { const f = await hd.getFile(); vals = JSON.parse(await f.text()); lidos.push(f); } catch {} continue; }
     if (hd.kind !== 'directory') continue;
     const ind = PASTA2IND[nome.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()]; if (!ind) continue;
     progOp('Lendo subpastas', ++lidas, DATA.ind.length);
@@ -599,9 +610,11 @@ async function lerPasta() {
         if (pl.ok && pl.res != null) planilha[ind] = { res: pl.res, meses: pl.meses, em: f.lastModified };
       }
       if (fn === MODELO_DOCX) { let ok = true; try { ok = await docxPreenchido(f); } catch {} if (!ok) continue; }
+      lidos.push(f);
       (evs[ind] ||= []).push({ id: nome + '/' + fn, ind, nome: fn, size: f.size, em: f.lastModified, fh, pasta: hd });
     }
   }
+  PastaDoPainel.mostraData('metas', $('h1'), lidos);
   Object.values(evs).forEach(a => a.sort((p, q) => p.em - q.em));
   for (const [i, v] of Object.entries(vals)) if (v && v.fonte === 'planilha' && !planilha[i]) { delete v.v; delete v.fonte; delete v.meses; }
   for (const [i, pl] of Object.entries(planilha)) vals[i] = { ...(vals[i] || {}), v: pl.res, fonte: 'planilha', meses: pl.meses, em: pl.em };
@@ -609,17 +622,12 @@ async function lerPasta() {
   const n = Object.values(evs).reduce((s, a) => s + a.length, 0);
   setSync(true, 'Pasta: ' + dir.name + ' · ' + n + ' arquivo(s)');
   $('#banner').hidden = false;
-  $('#banner').innerHTML = `Salvando na pasta <b>${esc(dir.name)}</b>. Cada indicador tem uma subpasta com o próprio nome (a pasta de cada meta aparece no detalhe do cargo, e o arquivo <i>${esc(GUIA)}</i> lista tudo). Em cada subpasta há a planilha mensal e o Word de justificativa para preencher; o resultado do ano da planilha entra sozinho no painel. Arquivos colocados direto nessas subpastas também aparecem como anexos. <button class="btn sm" data-pasta="ler">Atualizar da pasta</button> <button class="btn sm ghost" data-pasta="nova">Trocar pasta</button><div class="pp" id="pprog"></div>`;
+  $('#banner').innerHTML = `${grava ? `Salvando na pasta <b>${esc(dir.name)}</b>.` : propria ? `Pasta <b>${esc(dir.name)}</b> aberta só para leitura. <button class="btn sm" data-pasta="gravar">Permitir gravação</button> para salvar resultados e criar as subpastas e os modelos.` : `A pasta <b>Metas 2026</b> não foi encontrada em <b>${esc(dir.name)}</b>. Crie uma pasta com esse nome para salvar resultados e evidências.`} Cada indicador tem uma subpasta com o próprio nome (a pasta de cada meta aparece no detalhe do cargo, e o arquivo <i>${esc(GUIA)}</i> lista tudo). Em cada subpasta há a planilha mensal e o Word de justificativa para preencher; o resultado do ano da planilha entra sozinho no painel. Arquivos colocados direto nessas subpastas também aparecem como anexos. <button class="btn sm" data-pasta="ler" data-pasta-atualizar>Atualizar da pasta</button><div class="pp" id="pprog"></div>`;
   keepFocus(render);
   return novas;
 }
-async function gravarDados() { const fh = await dir.getFileHandle('dados-metas-2026.json', { create: true }); const w = await fh.createWritable(); await w.write(JSON.stringify(st.vals, null, 1)); await w.close(); }
-async function gravarArquivo(indId, f) { const sub = await dir.getDirectoryHandle(pastaDe(IND[indId]), { create: true }); const fh = await sub.getFileHandle(f.name, { create: true }); const w = await fh.createWritable(); await w.write(f); await w.close(); }
-function bannerPasta(msg) {
-  $('#banner').hidden = false;
-  if (window.showDirectoryPicker) $('#banner').innerHTML = esc(msg) + ' <button class="btn sm" data-pasta="con">Conectar pasta</button> <span>Escolha a pasta onde ficarão os resultados e as evidências; ao conectar, o painel cria uma subpasta para cada indicador, com uma planilha mensal e um Word de justificativa para preencher, e um arquivo LEIA-ME dizendo onde colocar cada arquivo.</span>';
-  else $('#banner').textContent = msg + ' Para salvar em uma pasta do computador, abra esta página no Chrome ou no Edge.';
-}
+async function gravarDados() { await exigeGravacao(); const fh = await dir.getFileHandle('dados-metas-2026.json', { create: true }); const w = await fh.createWritable(); await w.write(JSON.stringify(st.vals, null, 1)); await w.close(); }
+async function gravarArquivo(indId, f) { await exigeGravacao(); const sub = await dir.getDirectoryHandle(pastaDe(IND[indId]), { create: true }); const fh = await sub.getFileHandle(f.name, { create: true }); const w = await fh.createWritable(); await w.write(f); await w.close(); }
 function findEv(id) { for (const a of Object.values(st.evs)) { const e = a.find(x => x.id === id); if (e) return e; } }
 async function fetchBytes(e) {
   if (e.fh) return new Uint8Array(await (await e.fh.getFile()).arrayBuffer());
@@ -648,7 +656,7 @@ async function removeEv(id) {
   const e = findEv(id); if (!e) return;
   const btn = document.querySelector(`[data-rm="${id}"]`);
   if (btn && btn.dataset.sure !== '1') { btn.dataset.sure = '1'; btn.textContent = 'confirmar remoção'; return; }
-  if (e.fh) { try { await e.pasta.removeEntry(e.nome); toast('Arquivo apagado da pasta'); await lerPasta(); } catch (er) { toast('Não foi possível apagar: ' + er.message, true); } return; }
+  if (e.fh) { try { await exigeGravacao(); await e.pasta.removeEntry(e.nome); toast('Arquivo apagado da pasta'); await lerPasta(); } catch (er) { toast('Não foi possível apagar: ' + er.message, true); } return; }
   try { if (db) await db.doc('evid/' + id).delete(); if (assets) assets.delete(e.asset).catch(() => {}); if (!live) { st.evs[e.ind] = evsOf(e.ind).filter(x => x.id !== id); render(); } toast('Evidência removida'); }
   catch (er) { toast('Não foi possível remover: ' + (er.message || er.code), true); }
 }
@@ -664,7 +672,7 @@ document.addEventListener('click', ev => {
   if (t.dataset.tab) return setTab(t.dataset.tab);
   if (t.dataset.area != null) { st.area = t.dataset.area; return renderCargos(); }
   if (t.dataset.cargo) { st.sel = st.sel === t.dataset.cargo ? null : t.dataset.cargo; renderCargos(); if (st.sel) $('#det')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); return; }
-  if (t.dataset.pasta) return t.dataset.pasta === 'ler' ? lerPasta().catch(e => toast(e.message, true)) : conectarPasta(t.dataset.pasta === 'nova');
+  if (t.dataset.pasta) return t.dataset.pasta === 'gravar' ? liberarGravacao() : pastaCentral.carregar();
   if (t.dataset.zip) return dlZip(t.dataset.zip);
   if (t.dataset.dl) return dlOne(t.dataset.dl);
   if (t.dataset.rm) return removeEv(t.dataset.rm);
@@ -690,9 +698,8 @@ async function boot() {
   try { const t = localStorage.getItem('metas-tab'); if (t) st.tab = t; } catch {}
   setTab(st.tab);
   if (!window.claude?.use) {
-    setSync(false, 'Nenhuma pasta conectada');
-    bannerPasta('Os resultados e as evidências ficam salvos em uma pasta do seu computador.');
-    try { const d = await idb(s => s.get('pasta')); if (d && (await d.queryPermission({ mode: 'readwrite' })) === 'granted') { dir = d; await lerPasta(); const rc = resumoCriacao(); if (rc) toast(rc + ' em ' + d.name); } else if (d) { dir = d; $('#banner').innerHTML = 'Última pasta usada: <b>' + esc(d.name) + '</b>. <button class="btn sm" data-pasta="con">Reconectar pasta</button> <button class="btn sm ghost" data-pasta="nova">Escolher outra</button>'; } } catch {}
+    setSync(false, 'Nenhuma pasta carregada');
+    pastaCentral.iniciar();
     return;
   }
   const timer = setTimeout(() => { if (!live) setSync(false, 'Sem resposta do banco de dados'); }, 10000);
